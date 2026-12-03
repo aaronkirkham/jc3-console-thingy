@@ -18,24 +18,15 @@
 #include "commands/world.h"
 
 WNDPROC WndProc_orig = nullptr;
+static HWND game_window = nullptr;
+
 LRESULT WINAPI WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
 {
-    auto game_state = *(uint32_t *)0x142D6F8AC;
-    auto clock      = &jc::Base::CClock::instance();
-
-    if (game_state == 15 && clock) {
-        if (!clock->m_paused) {
-            if (Input::Get()->WndProc(uMsg, wParam, lParam)) {
-                return 0;
-            }
-        }
-        // disable input if the clock is paused and input is still enabled somehow
-        else if (Input::Get()->IsInputEnabled()) {
-            Input::Get()->EnableInput(false);
-        }
+    if (Input::Get()->WndProc(hwnd, uMsg, wParam, lParam)) {
+        return uMsg == WM_SETCURSOR ? TRUE : 0;
     }
 
-    return CallWindowProc(WndProc_orig, hwnd, uMsg, wParam, lParam);
+    return CallWindowProcW(WndProc_orig, hwnd, uMsg, wParam, lParam);
 }
 
 static uintptr_t D3D11CreateDevice_orig = 0;
@@ -72,8 +63,8 @@ HRESULT          D3D11CreateDevice(IDXGIAdapter *pAdapter, D3D_DRIVER_TYPE Drive
             hk::put<uint32_t>(0x140F46300, 0x90C301B0);
         }
 
-        HWND hwnd    = *(HWND *)0x142E22A18;
-        WndProc_orig = (WNDPROC)SetWindowLongPtr(hwnd, GWLP_WNDPROC, (LONG_PTR)WndProc);
+        game_window  = *(HWND *)0x142E22A18;
+        WndProc_orig = (WNDPROC)SetWindowLongPtrW(game_window, GWLP_WNDPROC, (LONG_PTR)WndProc);
 
         // focus lost
         static hk::inject_call<void, HWND, bool> lose_focus(0x14000B291);
@@ -85,7 +76,7 @@ HRESULT          D3D11CreateDevice(IDXGIAdapter *pAdapter, D3D_DRIVER_TYPE Drive
         // focus gained
         static hk::inject_call<void, HWND> gain_focus(0x14000B284);
         gain_focus.inject([](HWND hwnd) {
-            gain_focus.call();
+            gain_focus.call(hwnd);
             Input::Get()->FocusChanged(false);
         });
 
@@ -94,7 +85,7 @@ HRESULT          D3D11CreateDevice(IDXGIAdapter *pAdapter, D3D_DRIVER_TYPE Drive
             Graphics::Get()->BeginDraw(device);
 
             // draw input
-            Input::Get()->Draw();
+            Input::Get()->Draw(game_window);
 
             Graphics::Get()->EndDraw();
 
@@ -141,8 +132,9 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         Graphics::Get()->Shutdown();
 
-        HWND hwnd    = *(HWND *)0x142E22A18;
-        WndProc_orig = (WNDPROC)SetWindowLongPtr(hwnd, GWLP_WNDPROC, (LONG_PTR)WndProc_orig);
+        if (WndProc_orig) {
+            SetWindowLongPtrW(game_window, GWLP_WNDPROC, (LONG_PTR)WndProc_orig);
+        }
     }
 
     return TRUE;

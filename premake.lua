@@ -7,6 +7,7 @@ workspace "jc3-console-thing"
   objdir "out"
   cppdialect "c++17"
   characterset "MBCS"
+  buildoptions { "/utf-8" }
   architecture "x64"
   disablewarnings { "26451", "26491", "26495", "28020" }
   defines { "WIN32", "WIN32_LEAN_AND_MEAN", "_CRT_SECURE_NO_WARNINGS", "_CRT_NONSTDC_NO_DEPRECATE" }
@@ -17,6 +18,7 @@ workspace "jc3-console-thing"
 
   filter "configurations:Release"
     optimize "On"
+    staticruntime "On"
 
 project "xinput9_1_0"
   kind "SharedLib"

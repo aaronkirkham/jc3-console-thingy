@@ -6,9 +6,9 @@ namespace jc::Input
 class CInputDeviceManager
 {
   public:
-    static CInputDeviceManager& instance()
+    static CInputDeviceManager* Get()
     {
-        return **(CInputDeviceManager**)0x142E2B6F8;
+        return *(CInputDeviceManager**)0x142E2B6F8;
     }
 
   public:
