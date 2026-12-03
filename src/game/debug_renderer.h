@@ -16,8 +16,8 @@ class PrimitiveRendererImpl
         CVector2f p1{topleft.x, bottomright.y};
         CVector2f p0{bottomright.x, topleft.y};
 
-        auto &leftcolor_  = CVector4f::FromARGB(leftcolor);
-        auto &rightcolor_ = CVector4f::FromARGB(rightcolor);
+        const auto leftcolor_  = CVector4f::FromARGB(leftcolor);
+        const auto rightcolor_ = CVector4f::FromARGB(rightcolor);
 
         DebugTriangleFilled(topleft, p1, p0, leftcolor_, leftcolor_, rightcolor_);
         DebugTriangleFilled(p0, p1, bottomright, rightcolor_, leftcolor_, rightcolor_);
@@ -38,9 +38,9 @@ class PrimitiveRendererImpl
 class CDebugRenderer
 {
   public:
-    static CDebugRenderer &instance()
+    static CDebugRenderer *Get()
     {
-        return **(CDebugRenderer **)0x142D39DE8;
+        return *(CDebugRenderer **)0x142D39DE8;
     }
 
   public:

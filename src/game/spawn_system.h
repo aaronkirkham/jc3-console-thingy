@@ -12,9 +12,9 @@ using spawned_objects = std::vector<std::shared_ptr<CGameObject>>;
 class CSpawnSystem
 {
   public:
-    static CSpawnSystem& instance()
+    static CSpawnSystem* Get()
     {
-        return **(CSpawnSystem**)0x142F18998;
+        return *(CSpawnSystem**)0x142F18998;
     }
 
     void Spawn(const std::string& model_name, const CMatrix4f& transform,

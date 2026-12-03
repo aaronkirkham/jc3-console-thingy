@@ -1,7 +1,12 @@
 #pragma once
 
 #include "command.h"
+#include "game/clock.h"
+#include "game/game_object.h"
+#include "game/player_manager.h"
+#include "game/spawn_system.h"
 
+#include <mutex>
 #include <set>
 
 class SpawnCommand : public ICommand
@@ -21,9 +26,10 @@ class SpawnCommand : public ICommand
     };
 #pragma pack(pop)
 
-  public:
-    inline static std::set<std::string> m_Hints = {};
+    inline static std::mutex m_hintMutex;
+    inline static std::set<std::string, std::less<>> m_Hints;
 
+  public:
     virtual const char *GetCommand() override
     {
         return "spawn";
@@ -34,11 +40,12 @@ class SpawnCommand : public ICommand
         static hk::inject_call<PropertyFileResult *, void *, PropertyFileResult *, uint32_t> add_event_hook(
             0x140EBFBD7);
         add_event_hook.inject([](void *file, PropertyFileResult *buf, uint32_t hash) {
-            PropertyFileResult model;
+            PropertyFileResult model{};
 
             add_event_hook.call(file, &model, 0xF71C2A21);
 
-            if (model.entry) {
+            if (model.base && model.entry) {
+                std::lock_guard<std::mutex> lock(m_hintMutex);
                 m_Hints.insert((char *)(model.base + model.entry->data));
             }
 
@@ -48,23 +55,44 @@ class SpawnCommand : public ICommand
 
     virtual bool Handler(const std::string &arguments) override
     {
-        auto  local_player = jc::CNetworkPlayerManager::instance().m_localPlayer->m_player;
-        auto  transform    = local_player->m_character->m_transform;
-        auto &aimpos       = local_player->m_aimControl->m_aimPos;
+        return SpawnAtAim(arguments);
+    }
+
+    static bool SpawnAtAim(const std::string &model)
+    {
+        if (model.empty() || !jc::IsGameplayActive()) {
+            return false;
+        }
+
+        const auto manager = jc::CNetworkPlayerManager::Get();
+        const auto local   = manager ? manager->m_localPlayer : nullptr;
+        const auto player  = local ? local->m_player.get() : nullptr;
+        const auto spawner = jc::CSpawnSystem::Get();
+        if (!player || !player->m_character || !player->m_aimControl || !spawner) {
+            return false;
+        }
+
+        auto        transform = player->m_character->m_transform;
+        const auto &aimpos    = player->m_aimControl->m_aimPos;
 
         transform.m[3].x = aimpos.x;
         transform.m[3].y = aimpos.y + 1.0f;
         transform.m[3].z = aimpos.z;
 
-        jc::CSpawnSystem::instance().Spawn(arguments, transform, [](const jc::spawned_objects &objects, void *) {
-            //
-        });
+        spawner->Spawn(model, transform, [](const jc::spawned_objects &, void *) {});
 
         return true;
     }
 
+    static bool IsRegistered(const char *model)
+    {
+        std::lock_guard<std::mutex> lock(m_hintMutex);
+        return m_Hints.find(model) != m_Hints.end();
+    }
+
     virtual std::vector<std::string> GetHints(const std::string &arguments) override
     {
+        std::lock_guard<std::mutex> lock(m_hintMutex);
         std::vector<std::string> result;
         std::copy_if(m_Hints.begin(), m_Hints.end(), std::back_inserter(result),
                      [&](const std::string &item) { return item.find(arguments) != std::string::npos; });

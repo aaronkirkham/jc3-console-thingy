@@ -6,9 +6,9 @@ namespace jc
 class CUIManager
 {
   public:
-    static CUIManager& instance()
+    static CUIManager* Get()
     {
-        return **(CUIManager**)0x142E2B700;
+        return *(CUIManager**)0x142E2B700;
     }
 
   public:

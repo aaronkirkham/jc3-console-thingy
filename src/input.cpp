@@ -7,8 +7,8 @@
 
 #include "hooking/hooking.h"
 
+#include "game/clock.h"
 #include "game/debug_renderer.h"
-#include "game/graphics_engine.h"
 #include "game/input_manager.h"
 #include "game/ui_manager.h"
 
@@ -16,39 +16,82 @@ static const int32_t _numHintsPerPage = 10;
 
 void Input::FocusChanged(bool lost_focus)
 {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
     m_hasFocus = !lost_focus;
 
-    // if we are drawing input and regained focus, lock the input once again
-    // as the game will unlock it automatically
-    if (m_drawInput && !lost_focus) {
-        jc::Input::CInputDeviceManager::instance().m_hasFocus = false;
+    m_spawnMenu.CancelClick();
+    if (m_overlay != Overlay::None && !jc::IsGameplayActive()) {
+        SetOverlay(Overlay::None);
+    }
+
+    // The game restores its own input focus after an Alt+Tab.
+    if (m_overlay != Overlay::None && !lost_focus) {
+        if (const auto input = jc::Input::CInputDeviceManager::Get()) {
+            input->m_hasFocus = false;
+        }
     }
 }
 
-void Input::EnableInput(bool toggle)
+void Input::SetOverlay(Overlay overlay)
 {
-    m_drawInput      = toggle;
-    m_currentHistory = 0;
-    m_selectedHint   = -1;
-    m_hintPage       = 0;
+    const bool wasOpen = m_overlay != Overlay::None;
+    const bool nowOpen = overlay != Overlay::None;
+    if (wasOpen != nowOpen) {
+        const auto ui = jc::CUIManager::Get();
+        if (nowOpen) {
+            m_hiddenHud = ui;
+            if (ui) {
+                m_hudWasActive = ui->m_active;
+                ui->m_active = false;
+            }
+        } else {
+            if (ui && ui == m_hiddenHud) {
+                ui->m_active = m_hudWasActive;
+            }
+            m_hiddenHud = nullptr;
+        }
+        if (const auto input = jc::Input::CInputDeviceManager::Get()) {
+            input->m_hasFocus = !nowOpen && m_hasFocus;
+        }
+    }
 
-    // toggle hud
-    jc::CUIManager().instance().m_active = !toggle;
+    if (overlay == Overlay::Console || m_overlay == Overlay::Console) {
+        m_currentHistory = 0;
+        m_selectedHint = -1;
+        m_hintPage = 0;
+    }
 
-    // freeze input
-    jc::Input::CInputDeviceManager::instance().m_hasFocus = !toggle;
+    m_overlay = overlay;
+    if (m_overlay == Overlay::SpawnMenu) {
+        m_spawnMenu.Open();
+    }
 }
 
-void Input::Draw()
+void Input::Draw(HWND window)
 {
-    auto device         = jc::NGraphicsEngine::CGraphicsEngine::instance().m_device;
-    auto debug_renderer = jc::CDebugRenderer::instance().m_primitiveRenderer;
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (m_overlay == Overlay::None) {
+        return;
+    }
+    if (!jc::IsGameplayActive()) {
+        SetOverlay(Overlay::None);
+        return;
+    }
+
+    const auto debug = jc::CDebugRenderer::Get();
+    const auto debug_renderer = debug ? debug->m_primitiveRenderer : nullptr;
+    if (m_overlay == Overlay::SpawnMenu) {
+        if (debug_renderer) {
+            m_spawnMenu.Draw(window, *debug_renderer);
+        }
+        return;
+    }
 
     static const float _hintItemHeight = 0.02f;
     static const float _fontSizeInput  = 0.0155f;
     static const float _fontSizeHint   = 0.0133f;
 
-    if (m_drawInput && (device && debug_renderer)) {
+    if (debug_renderer) {
         // draw hints
         if (m_cmd && m_hints.size() > 0) {
             const auto  count        = std::clamp<uint32_t>((m_hints.size() - m_hintPage), 0, _numHintsPerPage);
@@ -78,19 +121,50 @@ void Input::Draw()
     }
 }
 
-bool Input::WndProc(uint32_t message, WPARAM wParam, LPARAM lParam)
+bool Input::WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    if (!jc::IsGameplayActive()) {
+        if (m_overlay != Overlay::None) {
+            SetOverlay(Overlay::None);
+        }
+        return false;
+    }
     if (!m_hasFocus) {
         return false;
     }
 
+    const bool tilde = ((lParam >> 16) & 0xFF) == 41;
+    if ((message == WM_KEYDOWN || message == WM_KEYUP) && (tilde || wParam == VK_F1)) {
+        if (message == WM_KEYDOWN && (lParam & (1L << 30)) == 0) {
+            const auto target = wParam == VK_F1 ? Overlay::SpawnMenu : Overlay::Console;
+            SetOverlay(m_overlay == target ? Overlay::None : target);
+        }
+        return true;
+    }
+    if (message == WM_CHAR && tilde) {
+        return true;
+    }
+
+    if (m_overlay == Overlay::SpawnMenu) {
+        if (message == WM_KEYUP && wParam == VK_ESCAPE) {
+            SetOverlay(Overlay::None);
+            return true;
+        }
+        return m_spawnMenu.WndProc(window, message, wParam, lParam);
+    }
+    return m_overlay == Overlay::Console && ConsoleWndProc(message, wParam, lParam);
+}
+
+bool Input::ConsoleWndProc(UINT message, WPARAM wParam, LPARAM lParam)
+{
     switch (message) {
         // fix ESC key still getting passed to the game when closing the input window
-        // this is because EnableInput will give focus back to the input manager and
+        // closing the console gives focus back to the input manager and
         // if we leave it on KEYDOWN the game will then see the ESC key as down
         case WM_KEYUP: {
             if (wParam == VK_ESCAPE && m_selectedHint == -1 && m_history[0].size() == 0) {
-                EnableInput(false);
+                SetOverlay(Overlay::None);
                 return true;
             }
 
@@ -98,124 +172,108 @@ bool Input::WndProc(uint32_t message, WPARAM wParam, LPARAM lParam)
         }
 
         case WM_KEYDOWN: {
-            // tilde key down and the previous key state was up
-            const auto vsc = MapVirtualKeyEx(static_cast<int32_t>(wParam), MAPVK_VK_TO_VSC, GetKeyboardLayout(0));
-            if ((vsc == 41 || wParam == VK_F1) && (lParam >> 30) == 0) {
-                EnableInput(!IsInputEnabled());
-                return true;
-            }
-
             // handle history navigation
-            if (m_drawInput) {
-                switch (wParam) {
-                    // handle CTRL + V
-                    case 0x56: {
-                        if (GetAsyncKeyState(VK_CONTROL) && (lParam >> 30) == 0) {
-                            m_selectedHint = -1;
-                            m_hintPage     = 0;
-                            m_history[0].append(util::GetClipboard());
-                            UpdateCurrentCommand();
-                            return true;
-                        }
-
-                        break;
-                    }
-
-                    case VK_ESCAPE: {
-                        if (m_selectedHint == -1) {
-                            if (m_history[0].size() > 0) {
-                                m_history[0]     = "";
-                                m_cmdText        = "";
-                                m_cmdArguments   = "";
-                                m_currentHistory = 0;
-                                m_hints.clear();
-                            }
-                        } else {
-                            m_selectedHint = -1;
-                            m_hintPage     = 0;
-                        }
-
+            switch (wParam) {
+                // handle CTRL + V
+                case 0x56: {
+                    if (GetAsyncKeyState(VK_CONTROL) && (lParam >> 30) == 0) {
+                        m_selectedHint = -1;
+                        m_hintPage     = 0;
+                        m_history[0].append(util::GetClipboard());
+                        UpdateCurrentCommand();
                         return true;
                     }
 
-                    case VK_UP: {
-                        // previous history item
-                        if (m_selectedHint == -1) {
-                            if (m_currentHistory == 0) {
-                                m_currentHistory = (m_history.size() - 1);
-                            } else if (m_currentHistory > 1) {
-                                --m_currentHistory;
-                            }
+                    break;
+                }
 
+                case VK_ESCAPE: {
+                    if (m_selectedHint == -1) {
+                        if (m_history[0].size() > 0) {
+                            m_history[0]     = "";
+                            m_cmdText        = "";
+                            m_cmdArguments   = "";
+                            m_currentHistory = 0;
+                            m_hints.clear();
+                        }
+                    } else {
+                        m_selectedHint = -1;
+                        m_hintPage     = 0;
+                    }
+
+                    return true;
+                }
+
+                case VK_UP: {
+                    // previous history item
+                    if (m_selectedHint == -1) {
+                        if (m_currentHistory == 0) {
+                            m_currentHistory = (m_history.size() - 1);
+                        } else if (m_currentHistory > 1) {
+                            --m_currentHistory;
+                        }
+
+                        m_history[0] = m_history[m_currentHistory];
+                        UpdateCurrentCommand(false);
+                        m_hints.clear();
+                    }
+                    // previous hint item
+                    else {
+                        if ((m_selectedHint % _numHintsPerPage) == 0) {
+                            m_hintPage = std::max((m_hintPage - _numHintsPerPage), 0);
+                        }
+
+                        m_selectedHint = std::max(--m_selectedHint, 0);
+                    }
+
+                    return true;
+                }
+
+                case VK_DOWN: {
+                    // next history item
+                    if (m_selectedHint == -1) {
+                        if (m_currentHistory > 0 && m_currentHistory < (m_history.size() - 1)) {
+                            ++m_currentHistory;
                             m_history[0] = m_history[m_currentHistory];
-                            UpdateCurrentCommand(false);
-                            m_hints.clear();
-                        }
-                        // previous hint item
-                        else {
-                            if ((m_selectedHint % _numHintsPerPage) == 0) {
-                                m_hintPage = std::max((m_hintPage - _numHintsPerPage), 0);
-                            }
-
-                            m_selectedHint = std::max(--m_selectedHint, 0);
+                        } else if (m_currentHistory == (m_history.size() - 1)) {
+                            m_currentHistory = 0;
+                            m_history[0]     = "";
                         }
 
-                        return true;
+                        UpdateCurrentCommand(false);
+                        m_hints.clear();
                     }
+                    // next hint item
+                    else {
+                        const auto size = m_hints.size();
+                        if (m_selectedHint != (size - 1)) {
+                            ++m_selectedHint;
 
-                    case VK_DOWN: {
-                        // next history item
-                        if (m_selectedHint == -1) {
-                            if (m_currentHistory > 0 && m_currentHistory < (m_history.size() - 1)) {
-                                ++m_currentHistory;
-                                m_history[0] = m_history[m_currentHistory];
-                            } else if (m_currentHistory == (m_history.size() - 1)) {
-                                m_currentHistory = 0;
-                                m_history[0]     = "";
-                            }
-
-                            UpdateCurrentCommand(false);
-                            m_hints.clear();
-                        }
-                        // next hint item
-                        else {
-                            const auto size = m_hints.size();
-                            if (m_selectedHint != (size - 1)) {
-                                ++m_selectedHint;
-
-                                if (size > _numHintsPerPage && (m_selectedHint % _numHintsPerPage) == 0) {
-                                    m_hintPage += _numHintsPerPage;
-                                }
+                            if (size > _numHintsPerPage && (m_selectedHint % _numHintsPerPage) == 0) {
+                                m_hintPage += _numHintsPerPage;
                             }
                         }
-
-                        return true;
                     }
 
-                    // move focus into the hints list
-                    case VK_TAB: {
-                        if (m_selectedHint == -1 && m_hints.size() > 0) {
-                            m_selectedHint = 0;
-                            m_hintPage     = 0;
-                        }
+                    return true;
+                }
 
-                        return true;
+                // move focus into the hints list
+                case VK_TAB: {
+                    if (m_selectedHint == -1 && m_hints.size() > 0) {
+                        m_selectedHint = 0;
+                        m_hintPage     = 0;
                     }
+
+                    return true;
                 }
             }
-
             break;
         }
 
         // handle input
         case WM_CHAR: {
-            if (m_drawInput && wParam > 0 && wParam < 0x10000) {
-                // ignore the tilde key, because we handle the toggle stuff in WM_KEYDOWN
-                // we don't want the key of that event leaking into our input text
-                if (((lParam >> 16) & 0xff) == 41) {
-                    break;
-                }
-
+            if (wParam > 0 && wParam < 0x10000) {
                 // ignore input if the control key is down
                 if (GetAsyncKeyState(VK_CONTROL)) {
                     break;
@@ -252,8 +310,8 @@ bool Input::WndProc(uint32_t message, WPARAM wParam, LPARAM lParam)
                         m_cmd = nullptr;
                         m_cmdText.clear();
                         m_cmdArguments.clear();
-                        EnableInput(false);
-                        break;
+                        SetOverlay(Overlay::None);
+                        return true;
                     }
 
                     case VK_BACK: {
@@ -288,11 +346,7 @@ bool Input::WndProc(uint32_t message, WPARAM wParam, LPARAM lParam)
     }
 
     // if we are drawing the input, don't let the game have any inputs
-    if (m_drawInput) {
-        return true;
-    }
-
-    return false;
+    return m_overlay == Overlay::Console;
 }
 
 bool Input::UpdateCurrentCommand(bool update_hints)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <memory>
+
 #include "player.h"
 
 #pragma pack(push, 1)
@@ -16,14 +18,14 @@ class CNetworkPlayer
 class CNetworkPlayerManager
 {
   public:
-    static CNetworkPlayerManager& instance()
+    static CNetworkPlayerManager* Get()
     {
-        return **(CNetworkPlayerManager**)0x142F36958;
+        return *(CNetworkPlayerManager**)0x142F36958;
     }
 
     static CCharacter* GetLocalPlayerCharacter()
     {
-        auto inst = &instance();
+        auto inst = Get();
         if (inst && inst->m_localPlayer && inst->m_localPlayer->m_character) {
             return inst->m_localPlayer->m_character.get();
         }
