@@ -26,8 +26,10 @@ struct Rect {
     }
 };
 
-constexpr const wchar_t* categories[] = {L"Машины", L"Авиация", L"Лодки", L"NPC"};
+constexpr const wchar_t* categories[] = {L"Машины", L"Авиация", L"Лодки", L"NPC",
+                                         L"Оружие", L"Животные", L"Объекты"};
 constexpr int categoryCount = static_cast<int>(std::size(categories));
+constexpr int rowsPerPage = 4;
 constexpr size_t maxQueryLength = 72;
 
 constexpr Rect panel{0.18f, 0.145f, 0.82f, 0.855f};
@@ -41,8 +43,10 @@ constexpr uint32_t accentText = 0xFFFFDB95;
 
 Rect CategoryRect(int index)
 {
-    const float left = 0.205f + index * 0.15f;
-    return {left, 0.236f, left + 0.14f, 0.286f};
+    constexpr float gap = 0.006f;
+    constexpr float step = (search.right - search.left + gap) / categoryCount;
+    const float left = search.left + index * step;
+    return {left, 0.236f, left + step - gap, 0.286f};
 }
 
 Rect RowRect(int index)
@@ -81,24 +85,6 @@ bool ContainsIgnoreCase(std::wstring_view value, std::wstring_view query)
 }
 } // namespace
 
-// Model IDs from the base game's spawn definitions in archives_win64/game2.arc.
-const SpawnMenu::Entry SpawnMenu::catalog[] = {
-    {0, L"Stria Joia", "v0502_car_solar_modernsedan_civilian_01"},
-    {0, L"Windhund 4", "v0003_car_autostraad_racinghothatch_civilian_01"},
-    {0, L"Verdeleon 3", "v0403_car_mugello_modernecosuper_civilian_01"},
-    {0, L"Mugello Farina Duo", "v0405_car_mugello_moderncircuitracer_civilian_01"},
-    {1, L"Eubus Eagle", "v2102_helicopter_eubus_utility_civilian_01"},
-    {1, L"Urga U17 Akrobat", "v4600_plane_urga_privatepropeller_civilian_01"},
-    {1, L"Stria Ghibli 3", "v4500_plane_solar_smallfloatprop_civilian_01"},
-    {2, L"Squalo X7", "v1400_boat_mugello_spyspeedboat_civilian_01"},
-    {2, L"Pescespada SS", "v1401_boat_mugello_racingboat_civilian_01"},
-    {2, L"Minnow", "v1701_boat_na_smalloldfishing_civilian_01"},
-    {3, L"Повстанец", "male_rebel_001"},
-    {3, L"Повстанка", "female_rebel_001"},
-    {3, L"Докер", "male_dock_worker_01"},
-    {3, L"Фермер", "male_farmer_002_avg"},
-};
-
 void SpawnMenu::Open()
 {
     m_query.clear();
@@ -115,8 +101,12 @@ void SpawnMenu::Filter()
 {
     m_results.clear();
     m_selected = -1;
+    m_firstVisible = 0;
+    m_wheelRemainder = 0;
     m_status = nullptr;
-    for (const auto& entry : catalog) {
+    CancelClick();
+    for (size_t index = 0; index < catalogSize; ++index) {
+        const auto& entry = catalog[index];
         if (entry.category == m_category &&
             (ContainsIgnoreCase(entry.name, m_query) || ContainsIgnoreCase(WideModel(entry.model), m_query))) {
             m_results.push_back(&entry);
@@ -141,9 +131,9 @@ void SpawnMenu::SelectAt(CVector2f point)
         }
     }
 
-    for (int index = 0; index < static_cast<int>(m_results.size()); ++index) {
+    for (int index = 0; index < VisibleCount(); ++index) {
         if (RowRect(index).Contains(point)) {
-            m_selected = index;
+            m_selected = m_firstVisible + index;
             m_status = nullptr;
             return;
         }
@@ -152,11 +142,37 @@ void SpawnMenu::SelectAt(CVector2f point)
 
 void SpawnMenu::SelectNext(int direction)
 {
-    if (!m_results.empty()) {
-        const int last = static_cast<int>(m_results.size()) - 1;
-        m_selected = m_selected < 0 && direction < 0 ? last : std::clamp(m_selected + direction, 0, last);
+    if (m_results.empty()) {
+        return;
+    }
+    if (m_selected < 0) {
+        m_selected = direction < 0 ? m_firstVisible + VisibleCount() - 1 : m_firstVisible;
+    } else {
+        m_selected = std::clamp(m_selected + direction, 0, static_cast<int>(m_results.size()) - 1);
+        m_firstVisible = std::clamp(m_firstVisible, m_selected - rowsPerPage + 1, m_selected);
+    }
+    m_status = nullptr;
+    CancelClick();
+}
+
+int SpawnMenu::VisibleCount() const
+{
+    return std::min(rowsPerPage, static_cast<int>(m_results.size()) - m_firstVisible);
+}
+
+void SpawnMenu::ScrollRows(int rows)
+{
+    const int lastPage = std::max(0, static_cast<int>(m_results.size()) - rowsPerPage);
+    const int first = std::clamp(m_firstVisible + rows, 0, lastPage);
+    if (first == m_firstVisible) {
+        return;
+    }
+    m_firstVisible = first;
+    if (m_selected < first || m_selected >= first + VisibleCount()) {
+        m_selected = -1;
         m_status = nullptr;
     }
+    CancelClick();
 }
 
 void SpawnMenu::SpawnSelected()
@@ -201,6 +217,8 @@ bool SpawnMenu::WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
                 case VK_RIGHT: SelectCategory((m_category + 1) % categoryCount); break;
                 case VK_UP: SelectNext(-1); break;
                 case VK_DOWN: SelectNext(1); break;
+                case VK_PRIOR: ScrollRows(-rowsPerPage); break;
+                case VK_NEXT: ScrollRows(rowsPerPage); break;
                 case VK_RETURN:
                     if ((lParam & (1L << 30)) == 0) {
                         SpawnSelected();
@@ -213,6 +231,13 @@ bool SpawnMenu::WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
                     break;
             }
             return true;
+        case WM_MOUSEWHEEL: {
+            m_wheelRemainder += GET_WHEEL_DELTA_WPARAM(wParam);
+            const int steps = m_wheelRemainder / WHEEL_DELTA;
+            m_wheelRemainder %= WHEEL_DELTA;
+            ScrollRows(-3 * steps);
+            return true;
+        }
         case WM_CHAR:
             if (wParam == 0x7F && GetKeyState(VK_CONTROL) < 0 && !m_query.empty()) {
                 m_query.clear();
@@ -260,6 +285,7 @@ bool SpawnMenu::WndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
 
 void SpawnMenu::Draw(HWND window, jc::PrimitiveRendererImpl& renderer) const
 {
+    static_assert(categoryCount == CategoryCount, "Each spawn category needs a tab label");
     const auto graphics = Graphics::Get();
     panel.Fill(renderer, 0xF0171F2A);
     Rect{panel.left, panel.top, panel.right, panel.top + 0.004f}.Fill(renderer, 0xFF72BEEA);
@@ -269,7 +295,7 @@ void SpawnMenu::Draw(HWND window, jc::PrimitiveRendererImpl& renderer) const
         const auto tab = CategoryRect(index);
         const bool active = index == m_category;
         tab.Fill(renderer, active ? 0xFF275370 : 0xFF26313F);
-        graphics->DrawString(categories[index], tab.left + 0.012f, tab.top + 0.010f, 0.020f,
+        graphics->DrawString(categories[index], tab.left + 0.007f, tab.top + 0.011f, 0.019f,
                              active ? textColor : mutedText);
     }
 
@@ -281,8 +307,10 @@ void SpawnMenu::Draw(HWND window, jc::PrimitiveRendererImpl& renderer) const
                               {search.right - 0.011f, search.bottom}, 0.022f,
                               m_query.empty() ? mutedText : textColor);
 
-    for (int index = 0; index < static_cast<int>(m_results.size()); ++index) {
-        const auto row = RowRect(index);
+    const int count = VisibleCount();
+    for (int slot = 0; slot < count; ++slot) {
+        const int index = m_firstVisible + slot;
+        const auto row = RowRect(slot);
         const auto entry = m_results[index];
         const bool selected = index == m_selected;
         row.Fill(renderer, selected ? 0xFF21465F : 0xFF222D3A);
@@ -290,8 +318,19 @@ void SpawnMenu::Draw(HWND window, jc::PrimitiveRendererImpl& renderer) const
         graphics->DrawString(WideModel(entry->model).c_str(), row.left + 0.011f, row.top + 0.036f,
                              0.016f, selected ? accentText : mutedText);
     }
-    if (m_results.empty()) {
+    const bool scrollable = m_results.size() > rowsPerPage;
+    if (count == 0) {
         graphics->DrawString(L"Ничего не найдено", 0.215f, 0.405f, 0.022f, mutedText);
+    } else if (scrollable) {
+        const auto range = std::to_wstring(m_firstVisible + 1) + L"–" + std::to_wstring(m_firstVisible + count) +
+                           L" из " + std::to_wstring(m_results.size());
+        graphics->DrawString(range.c_str(), 0.722f, 0.369f, 0.014f, mutedText);
+
+        const Rect track{0.801f, RowRect(0).top, 0.805f, RowRect(rowsPerPage - 1).bottom};
+        const float rowFraction = (track.bottom - track.top) / static_cast<float>(m_results.size());
+        const float thumbTop = track.top + rowFraction * m_firstVisible;
+        track.Fill(renderer, 0xFF26313F);
+        Rect{track.left, thumbTop, track.right, thumbTop + rowFraction * count}.Fill(renderer, 0xFF487E9F);
     }
 
     spawnButton.Fill(renderer, m_selected < 0 ? 0xFF313D4B : m_spawnPressed ? 0xFF346283 : 0xFF93D4F5);
@@ -300,6 +339,9 @@ void SpawnMenu::Draw(HWND window, jc::PrimitiveRendererImpl& renderer) const
     graphics->DrawString(m_status ? m_status : L"↑ ↓  Выбор    ← →  Категории    Enter  Спавн",
                          0.205f, 0.773f, 0.017f, m_status ? accentText : mutedText);
     graphics->DrawString(L"F1 / Esc  Закрыть", 0.205f, 0.818f, 0.015f, mutedText);
+    if (scrollable) {
+        graphics->DrawString(L"Колесо / PgUp / PgDn  Прокрутка", 0.338f, 0.818f, 0.015f, mutedText);
+    }
 
     POINT cursor{};
     if (window && GetCursorPos(&cursor) && ScreenToClient(window, &cursor)) {
